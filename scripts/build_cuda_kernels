@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+#
+# Compile this package's CUDA kernels, which `go build -tags cuda` links as
+# ${SRCDIR}/<name>.o (backend/cuda_kernels.go, #cgo LDFLAGS).
+#
+#   scripts/build_cuda_kernels            in a checkout: objects next to the sources
+#   scripts/build_cuda_kernels <dir>      copy the module into <dir> and compile there --
+#                                         for a module in the read-only module cache; the
+#                                         consumer then builds against <dir> (README.md)
+#
+# WHICH kernels is read out of cuda_kernels.go, not listed here, so the list cannot fall
+# behind the link line. An object newer than its source is left alone.
+#
+# CUDA_HOME names the toolkit when nvcc is not on PATH; GOHPC_GENCODE the architectures
+# (default: sm_80 A100, sm_86 A40, sm_90 H100/H200), so that one build runs on whichever
+# model a scheduler hands out.
+set -euo pipefail
+
+src="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+dst="$src"
+if [ $# -ge 1 ]; then
+    dst="$1"
+    mkdir -p "$dst"
+    dst="$(cd "$dst" && pwd)"
+    # The module cache is read-only, and so would the copy be.
+    cp -r "$src/." "$dst/"
+    chmod -R u+w "$dst"
+fi
+[ -w "$dst/backend" ] || {
+    echo "build_cuda_kernels: $dst/backend is not writable; name a directory to build in" >&2
+    exit 1
+}
+
+: "${CUDA_HOME:=${CUDA_INSTALL_PATH:-${CUDA_ROOT:-/usr/local/cuda}}}"
+nvcc="$(command -v nvcc || true)"
+[ -n "$nvcc" ] || nvcc="$CUDA_HOME/bin/nvcc"
+[ -x "$nvcc" ] || { echo "build_cuda_kernels: nvcc not found (set CUDA_HOME)" >&2; exit 1; }
+
+gencode=""
+for arch in ${GOHPC_GENCODE:-80 86 90}; do
+    gencode="$gencode -gencode arch=compute_$arch,code=sm_$arch"
+done
+
+kernels="$(grep -o '\${SRCDIR}/[A-Za-z0-9_]*\.o' "$dst/backend/cuda_kernels.go" \
+           | sed 's|.*/||; s|\.o$||' | sort -u)"
+[ -n "$kernels" ] || {
+    echo "build_cuda_kernels: backend/cuda_kernels.go names no kernel objects" >&2
+    exit 1
+}
+for ker in $kernels; do
+    cu="$dst/backend/$ker.cu"
+    obj="$dst/backend/$ker.o"
+    [ -f "$cu" ] || { echo "build_cuda_kernels: $cu is linked and does not exist" >&2; exit 1; }
+    if [ -f "$obj" ] && [ "$obj" -nt "$cu" ]; then
+        echo "nvcc: $ker.o is up to date"
+        continue
+    fi
+    echo "nvcc: $ker.cu"
+    # shellcheck disable=SC2086
+    "$nvcc" -O3 -std=c++14 $gencode -c "$cu" -o "$obj"
+done
+echo "$dst"

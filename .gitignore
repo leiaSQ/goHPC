@@ -1,0 +1,3 @@
+# nvcc's objects, built next to their sources (scripts/build_cuda_kernels)
+*.o
+*.test
