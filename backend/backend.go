@@ -665,6 +665,15 @@ var HostBatchMinFlops = 4e6
 // GOMAXPROCS times its own thread count.
 var blasSerial = func() (restore func()) { return func() {} }
 
+// blasWorker does the same from inside one worker, for a BLAS whose thread count belongs
+// to the calling thread rather than to the process; the function it returns undoes it as
+// the worker leaves. hostPool is false when neither hook can hold the BLAS to one thread,
+// and the members then run on the calling goroutine with the BLAS threading each of them.
+var (
+	blasWorker = func() (leave func()) { return func() {} }
+	hostPool   = true
+)
+
 // forEachMember calls f(i) for every i in [0, n), on GOMAXPROCS workers when the batch is
 // worth it. The callers guarantee that the members write disjoint storage, so the order
 // they run in is free. Members are claimed in runs from a shared counter rather than
@@ -672,7 +681,7 @@ var blasSerial = func() (restore func()) { return func() {} }
 // member is raised again on the calling goroutine, where a caller's recover can see it.
 func forEachMember(n int, flops float64, f func(i int)) {
 	workers := min(runtime.GOMAXPROCS(0), n)
-	if workers < 2 || flops < HostBatchMinFlops {
+	if workers < 2 || flops < HostBatchMinFlops || !hostPool {
 		for i := range n {
 			f(i)
 		}
@@ -696,6 +705,7 @@ func forEachMember(n int, flops float64, f func(i int)) {
 					next.Store(int64(n)) // let the other workers run out
 				}
 			}()
+			defer blasWorker()()
 			for {
 				lo := int(next.Add(int64(run))) - run
 				if lo >= n {
