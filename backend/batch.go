@@ -16,7 +16,10 @@ package backend
 // write to the same offset — batches are formed per shape, taking at most one block per
 // distinct write offset. For formic acid this collapses 55,097 calls into 1,002.
 
-import "slices"
+import (
+	"fmt"
+	"slices"
+)
 
 // Block is one resident operator block placed with its top-left corner at
 // (RowOff, ColOff). A Diag block lies on the block diagonal and is applied once; an
@@ -49,6 +52,12 @@ type Batch struct {
 // The number of batches per bucket is therefore the largest number of blocks sharing
 // any single write offset — which is what makes the batches as wide as possible while
 // keeping every write disjoint.
+//
+// Distinct offsets are disjoint writes only if same-shaped blocks sit on a common grid: two
+// write offsets of one bucket must be at least a block's write extent apart. That holds for
+// an operator whose blocks span whole configuration groups, and it is checked here, because
+// two members of a batch writing overlapping rows lose updates on every backend that runs
+// the members concurrently — which now includes the host.
 func PlanBatches(blocks []Block) []Batch {
 	type key struct {
 		rows, cols int
@@ -93,6 +102,16 @@ func PlanBatches(blocks []Block) []Batch {
 			offs = append(offs, off)
 		}
 		slices.Sort(offs)
+		extent := k.rows // rows written by the untransposed application
+		if k.trans {
+			extent = k.cols
+		}
+		for i := 1; i < len(offs); i++ {
+			if offs[i]-offs[i-1] < extent {
+				panic(fmt.Sprintf("backend: PlanBatches: %dx%d blocks write %d rows at offsets %d and %d, which overlap",
+					k.rows, k.cols, extent, offs[i-1], offs[i]))
+			}
+		}
 
 		// Deal each offset group's blocks across the depth batches in ONE pass over the members,
 		// rather than re-scanning every offset once per batch. The old form was

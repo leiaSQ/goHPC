@@ -1,6 +1,10 @@
 package backend
 
-import "testing"
+import (
+	"math/rand"
+	"runtime"
+	"testing"
+)
 
 // fakeMat is a DeviceMat with the given dims and no storage.
 type fakeMat struct{ r, c int }
@@ -110,4 +114,103 @@ func TestPlanBatchesDeterministic(t *testing.T) {
 			}
 		}
 	}
+}
+
+// TestPlanBatchesRejectsOverlappingWrites pins the grid precondition: two same-shaped blocks
+// whose write offsets differ by less than a block would share rows inside one batch, which a
+// backend that runs the members concurrently turns into lost updates.
+func TestPlanBatchesRejectsOverlappingWrites(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("expected a panic for same-shaped blocks 5 rows apart and 10 rows tall")
+		}
+	}()
+	PlanBatches([]Block{
+		{A: fakeMat{10, 4}, RowOff: 0, ColOff: 0, Diag: true},
+		{A: fakeMat{10, 4}, RowOff: 5, ColOff: 20, Diag: true},
+	})
+}
+
+// TestGemmMatBatchedConcurrentMatchesLoop sends a planned batch down the host's worker pool
+// and requires the result bit for bit equal to the members issued one at a time: every
+// member writes its own row band, so the order they run in cannot show.
+func TestGemmMatBatchedConcurrentMatchesLoop(t *testing.T) {
+	old := HostBatchMinFlops
+	HostBatchMinFlops = 0
+	defer func() { HostBatchMinFlops = old }()
+	prev := runtime.GOMAXPROCS(4)
+	defer runtime.GOMAXPROCS(prev)
+
+	be := Gonum{}
+	rng := rand.New(rand.NewSource(7))
+	const groups, nv, cols = 23, 9, 5
+	n := groups * nv
+	var blocks []Block
+	for gr := range groups {
+		for gc := 0; gc <= gr; gc++ {
+			m := NewMat(nv, nv)
+			for i := range m.Data {
+				m.Data[i] = rng.NormFloat64()
+			}
+			blocks = append(blocks, Block{A: be.UploadMat(m), RowOff: gr * nv, ColOff: gc * nv, Diag: gr == gc})
+		}
+	}
+	in := make(Vec, n*cols)
+	for i := range in {
+		in[i] = rng.NormFloat64()
+	}
+	apply := func(batched bool) Vec {
+		x := BlockView{V: be.Upload(in), Rows: n, Cols: cols, Ld: n}
+		y := BlockView{V: be.Alloc(n * cols), Rows: n, Cols: cols, Ld: n}
+		for _, bt := range PlanBatches(blocks) {
+			var sa []DeviceMat
+			var sb, sc []BlockView
+			for _, idx := range bt.Blocks {
+				p := blocks[idx]
+				sa = append(sa, p.A)
+				if bt.Trans {
+					sb, sc = append(sb, x.RowRange(p.RowOff, nv)), append(sc, y.RowRange(p.ColOff, nv))
+				} else {
+					sb, sc = append(sb, x.RowRange(p.ColOff, nv)), append(sc, y.RowRange(p.RowOff, nv))
+				}
+			}
+			if batched {
+				be.GemmMatBatched(bt.Trans, 1, sa, sb, 1, sc)
+				continue
+			}
+			for i := range sa {
+				be.GemmMat(bt.Trans, 1, sa[i], sb[i], 1, sc[i])
+			}
+		}
+		return be.Download(y.V)
+	}
+	got, want := apply(true), apply(false)
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("element %d: batched %g != looped %g", i, got[i], want[i])
+		}
+	}
+}
+
+// TestGemmMatBatchedRaisesMemberPanic: a member that panics on a worker must panic on the
+// calling goroutine, where the caller's recover is.
+func TestGemmMatBatchedRaisesMemberPanic(t *testing.T) {
+	old := HostBatchMinFlops
+	HostBatchMinFlops = 0
+	defer func() { HostBatchMinFlops = old }()
+	prev := runtime.GOMAXPROCS(4)
+	defer runtime.GOMAXPROCS(prev)
+
+	be := Gonum{}
+	good := BlockView{V: be.Alloc(4), Rows: 2, Cols: 2, Ld: 2}
+	a := be.UploadMat(NewMat(2, 2))
+	bad := BlockView{V: be.Alloc(9), Rows: 3, Cols: 3, Ld: 3} // 3 rows against a 2x2 block
+	defer func() {
+		if recover() == nil {
+			t.Fatal("expected the member's shape panic on the calling goroutine")
+		}
+	}()
+	out := func() BlockView { return BlockView{V: be.Alloc(4), Rows: 2, Cols: 2, Ld: 2} }
+	be.GemmMatBatched(false, 1, []DeviceMat{a, a, a, a}, []BlockView{good, good, bad, good},
+		1, []BlockView{out(), out(), out(), out()})
 }

@@ -38,6 +38,18 @@ import (
 // lapackRowMajor is LAPACKE's LAPACK_ROW_MAJOR.
 const lapackRowMajor = 101
 
+// LAPACKE's own failures, as opposed to an illegal argument of the routine underneath.
+const (
+	lapackeWorkMemoryError      = -1010
+	lapackeTransposeMemoryError = -1011
+)
+
+// dsyevdMaxN is the order from which dsyevd's workspace, 1 + 6n + 2n², no longer fits the
+// 32-bit integers of the LP64 interface this build links. The size query then wraps to a
+// small or negative number and the solve reads outside what was allocated, so such a
+// matrix goes to gonum's dsyev instead: far slower, and correct.
+const dsyevdMaxN = 32767
+
 func init() { symEig = symEigLapacke }
 
 // symEigLapacke returns the ascending eigenvalues and the eigenvectors (as columns
@@ -52,6 +64,9 @@ func symEigLapacke(a Mat) ([]float64, Mat) {
 	if n == 0 {
 		return nil, NewMat(0, 0)
 	}
+	if n >= dsyevdMaxN {
+		return symEigGonum(a)
+	}
 	// dsyevd overwrites its input; a.Data belongs to the caller (the projected
 	// matrix T), so work on a copy.
 	out := NewMat(n, n)
@@ -63,7 +78,10 @@ func symEigLapacke(a Mat) ([]float64, Mat) {
 		(*C.double)(unsafe.Pointer(&evals[0])))
 
 	switch {
+	case info == lapackeWorkMemoryError || info == lapackeTransposeMemoryError:
+		panic(fmt.Sprintf("backend: LAPACKE_dsyevd: out of memory at n = %d", n))
 	case info < 0:
+		// Argument 5 is the matrix: LAPACKE reports a NaN in it this way.
 		panic(fmt.Sprintf("backend: LAPACKE_dsyevd: illegal argument %d", -info))
 	case info > 0:
 		panic("backend: symmetric eigendecomposition failed to converge")

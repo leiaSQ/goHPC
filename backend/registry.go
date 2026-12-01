@@ -68,7 +68,7 @@ func MultiDevice(name string) bool {
 // NewAll returns one backend instance per visible device for a multi-device backend,
 // or a single instance for a host backend. maxDevices > 0 caps the count (0 = all
 // visible); it never returns more than DeviceCount(name). The caller owns every
-// returned backend and must Release them.
+// returned backend.
 func NewAll(name string, maxDevices int) ([]Backend, error) {
 	if name == "" {
 		name = "gonum"

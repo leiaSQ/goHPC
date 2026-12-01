@@ -26,6 +26,9 @@ package backend
 
 import (
 	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"gonum.org/v1/gonum/blas"
@@ -76,6 +79,11 @@ func (b BlockView) Cut(n int) BlockView { b.Cols = n; return b }
 
 // ColRange returns columns [lo, hi) of b, sharing storage.
 func (b BlockView) ColRange(lo, hi int) BlockView {
+	if hi == lo {
+		// An empty range has no last column to measure the view by: the length below would
+		// be Rows-Ld, which is negative whenever the panel is a row band of a wider one.
+		return BlockView{V: b.V.Slice(0, 0), Rows: b.Rows, Cols: 0, Ld: b.Ld}
+	}
 	return BlockView{V: b.V.Slice(lo*b.Ld, (hi-lo-1)*b.Ld+b.Rows), Rows: b.Rows, Cols: hi - lo, Ld: b.Ld}
 }
 
@@ -83,6 +91,9 @@ func (b BlockView) ColRange(lo, hi int) BlockView {
 // the result begins at offset j*Ld of the sliced buffer, so the leading dimension is
 // unchanged — this is how an operator block addresses its row band of a panel.
 func (b BlockView) RowRange(r0, rows int) BlockView {
+	if b.Cols == 0 {
+		return BlockView{V: b.V.Slice(0, 0), Rows: rows, Cols: 0, Ld: b.Ld}
+	}
 	return BlockView{V: b.V.Slice(r0, (b.Cols-1)*b.Ld+rows), Rows: rows, Cols: b.Cols, Ld: b.Ld}
 }
 
@@ -90,7 +101,9 @@ func (b BlockView) RowRange(r0, rows int) BlockView {
 // transpose: identical memory, dims swapped, Stride = Ld. Callers compensate by
 // swapping the operand order and transpose flags (see Gonum.Gemm).
 func (b BlockView) general(data []float64) blas64.General {
-	return blas64.General{Rows: b.Cols, Cols: b.Rows, Stride: b.Ld, Data: data}
+	// BLAS checks the leading dimension before its empty-operand quick return, so a panel
+	// with no rows (Ld = 0) must still present a stride of at least one.
+	return blas64.General{Rows: b.Cols, Cols: b.Rows, Stride: max(1, b.Ld), Data: data}
 }
 
 // Mat is a dense real matrix stored row-major (Data[i*Cols+j]), matching the
@@ -113,7 +126,7 @@ func (m Mat) At(i, j int) float64 { return m.Data[i*m.Cols+j] }
 func (m Mat) Set(i, j int, v float64) { m.Data[i*m.Cols+j] = v }
 
 func (m Mat) general() blas64.General {
-	return blas64.General{Rows: m.Rows, Cols: m.Cols, Stride: m.Cols, Data: m.Data}
+	return blas64.General{Rows: m.Rows, Cols: m.Cols, Stride: max(1, m.Cols), Data: m.Data}
 }
 
 // MulVec returns m·x as a fresh host vector (no accumulation). Used by the small,
@@ -202,7 +215,7 @@ type Backend interface {
 	Zero(v Vector)             // v[:] = 0
 	Copy(dst, src Vector)      // dst[:] = src
 	Free(v Vector)             // release (no-op for host backends)
-	UploadMat(m Mat) DeviceMat // resident copy of an (immutable) block
+	UploadMat(m Mat) DeviceMat // resident form of an (immutable) block; a host backend keeps m itself
 	FreeMat(m DeviceMat)       // release an UploadMat allocation (no-op for host backends)
 
 	// BLAS-1 on resident vectors (scalars are returned to the host).
@@ -242,11 +255,12 @@ type Backend interface {
 	// Rows/Cols/Ld — and the c[i] must be pairwise non-overlapping, because a batched
 	// GEMM runs its members concurrently and they accumulate (beta = 1).
 	// PlanBatches builds batches satisfying exactly that contract. On a GPU this is one
-	// kernel launch instead of len(a); on a host backend it is the obvious loop.
+	// kernel launch instead of len(a); on a host backend the members are shared out
+	// over GOMAXPROCS workers.
 	GemmMatBatched(transA bool, alpha float64, a []DeviceMat, b []BlockView, beta float64, c []BlockView)
 
 	// SymEig returns the ascending eigenvalues and eigenvectors (as columns of
-	// the returned Mat) of the symmetric host matrix a. The lower triangle of a is
+	// the returned Mat) of the symmetric host matrix a. The upper triangle of a is
 	// read. Used for the dense validation path and to diagonalize the (small)
 	// projected matrix inside Lanczos — always small, hence host-side.
 	SymEig(a Mat) (evals []float64, evecs Mat)
@@ -447,8 +461,18 @@ type DeviceAccess interface {
 // hostVec is the Gonum backend's Vector: a plain host slice. Slice shares storage.
 type hostVec struct{ d []float64 }
 
-func (v hostVec) Len() int                { return len(v.d) }
-func (v hostVec) Slice(off, n int) Vector { return hostVec{d: v.d[off : off+n]} }
+func (v hostVec) Len() int { return len(v.d) }
+
+// Slice is bounded by the view's LENGTH. A plain v.d[off:off+n] is bounded by its capacity,
+// which for a column of a panel runs to the end of the panel: a row count one too large
+// would then read and accumulate into the next column without a word, on the very backend
+// the others are checked against.
+func (v hostVec) Slice(off, n int) Vector {
+	if off < 0 || n < 0 || off+n > len(v.d) {
+		panic(fmt.Sprintf("backend: Slice(%d, %d) outside a vector of length %d", off, n, len(v.d)))
+	}
+	return hostVec{d: v.d[off : off+n : off+n]}
+}
 
 // hostMat is the Gonum backend's DeviceMat: the host Mat itself (blocks are
 // immutable, so no copy is needed).
@@ -534,8 +558,32 @@ func (Gonum) Gemm(transA, transB bool, alpha float64, a, b BlockView, beta float
 		}
 		return blas.NoTrans
 	}
+	k := a.Cols
+	if transA {
+		k = a.Rows
+	}
+	if k == 0 || c.Rows == 0 || c.Cols == 0 {
+		scaleHostPanel(c, beta)
+		return
+	}
 	blas64.Gemm(t(transB), t(transA), alpha,
 		b.general(host(b.V)), a.general(host(a.V)), beta, c.general(host(c.V)))
+}
+
+// scaleHostPanel is what a product with nothing to sum leaves of c := alpha*a*b + beta*c.
+// BLAS validates the storage of its operands before it looks for an empty one, and an
+// empty panel has no storage to validate, so the host takes this case itself.
+func scaleHostPanel(c BlockView, beta float64) {
+	if beta == 1 || c.Rows == 0 {
+		return
+	}
+	d := host(c.V)
+	for j := range c.Cols {
+		col := d[j*c.Ld : j*c.Ld+c.Rows]
+		for i := range col {
+			col[i] *= beta
+		}
+	}
 }
 
 func (Gonum) AxpyDiag(d, x, y Vector) {
@@ -559,15 +607,109 @@ func (Gonum) GemmMat(transA bool, alpha float64, a DeviceMat, b BlockView, beta 
 	if transA {
 		ta = blas.NoTrans
 	}
+	if m := a.(hostMat).m; m.Rows == 0 || m.Cols == 0 || c.Cols == 0 {
+		scaleHostPanel(c, beta)
+		return
+	}
 	blas64.Gemm(blas.NoTrans, ta, alpha,
 		b.general(host(b.V)), a.(hostMat).m.general(), beta, c.general(host(c.V)))
 }
 
-// GemmMatBatched on the host is the loop the batch exists to avoid on a device: the
-// per-call overhead of a host BLAS call is nanoseconds, not microseconds.
+// GemmMatBatched shares the members of a batch out over the host's cores.
+//
+// A block-sparse operator is thousands of small blocks, and a BLAS call on one of them is
+// too small for the library underneath to thread: gonum splits a 100 x 100 product four
+// ways at most, and OpenBLAS gains nothing at that size (36 GFLOP/s on four threads
+// against 37 on one). Issued one after the other, the members therefore ran on little
+// more than one core whatever GOMAXPROCS said -- 2.2x on 16 threads, measured on a whole
+// sector solve. The contract already says what makes the fan-out safe: the c[i] of one
+// batch do not overlap, so each member accumulates into storage no other member touches
+// and the result is bit for bit the serial loop's.
 func (g Gonum) GemmMatBatched(transA bool, alpha float64, a []DeviceMat, b []BlockView, beta float64, c []BlockView) {
+	flops := 0.0
 	for i := range a {
+		rows, cols := a[i].Dims()
+		flops += 2 * float64(rows) * float64(cols) * float64(b[i].Cols)
+	}
+	forEachMember(len(a), flops, func(i int) {
 		g.GemmMat(transA, alpha, a[i], b[i], beta, c[i])
+	})
+}
+
+// gemmBatched is the host half of GemmBatch: the same fan-out over panel-panel products.
+// It is not exported as the BatchedGemm capability because the device backends embed
+// Gonum and would inherit it for vectors that are not host slices.
+func (g Gonum) gemmBatched(transA, transB bool, alpha float64, a, b []BlockView, beta float64, c []BlockView) {
+	flops := 0.0
+	for i := range a {
+		k := a[i].Cols
+		if transA {
+			k = a[i].Rows
+		}
+		flops += 2 * float64(c[i].Rows) * float64(c[i].Cols) * float64(k)
+	}
+	forEachMember(len(a), flops, func(i int) {
+		g.Gemm(transA, transB, alpha, a[i], b[i], beta, c[i])
+	})
+}
+
+// HostBatchMinFlops is the size of a batch, in floating-point operations, below which its
+// members are issued on the calling goroutine: starting the workers costs tens of
+// microseconds, which is more than a batch this small takes. A variable so that a test
+// can send a small batch down the concurrent path.
+var HostBatchMinFlops = 4e6
+
+// blasSerial holds the BLAS underneath to one thread per call until the function it
+// returns is called. The pure-Go engine has no thread count to set; openblas.go replaces
+// this, because a threaded OpenBLAS entered from GOMAXPROCS goroutines at once would run
+// GOMAXPROCS times its own thread count.
+var blasSerial = func() (restore func()) { return func() {} }
+
+// forEachMember calls f(i) for every i in [0, n), on GOMAXPROCS workers when the batch is
+// worth it. The callers guarantee that the members write disjoint storage, so the order
+// they run in is free. Members are claimed in runs from a shared counter rather than
+// dealt out up front, because a batch may mix cheap and expensive members. A panic in a
+// member is raised again on the calling goroutine, where a caller's recover can see it.
+func forEachMember(n int, flops float64, f func(i int)) {
+	workers := min(runtime.GOMAXPROCS(0), n)
+	if workers < 2 || flops < HostBatchMinFlops {
+		for i := range n {
+			f(i)
+		}
+		return
+	}
+	defer blasSerial()()
+	run := max(1, n/(8*workers))
+	var (
+		next     atomic.Int64
+		wg       sync.WaitGroup
+		failOnce sync.Once
+		failure  any
+	)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					failOnce.Do(func() { failure = r })
+					next.Store(int64(n)) // let the other workers run out
+				}
+			}()
+			for {
+				lo := int(next.Add(int64(run))) - run
+				if lo >= n {
+					return
+				}
+				for i := lo; i < min(lo+run, n); i++ {
+					f(i)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if failure != nil {
+		panic(failure)
 	}
 }
 
@@ -585,7 +727,15 @@ func (Gonum) GemvT(alpha float64, a DeviceMat, x, y Vector) {
 // GFLOP/s for the divide-and-conquer dsyevd on the same OpenBLAS. Since the
 // projected Lanczos matrix reaches dim ~11600 for formic acid, where this is
 // O(dim³), openblas.go swaps in LAPACKE_dsyevd.
-func (Gonum) SymEig(a Mat) ([]float64, Mat) { return symEig(a) }
+func (Gonum) SymEig(a Mat) ([]float64, Mat) {
+	if a.Rows != a.Cols {
+		panic(fmt.Sprintf("backend: SymEig of a %d x %d matrix", a.Rows, a.Cols))
+	}
+	if a.Rows == 0 {
+		return nil, NewMat(0, 0)
+	}
+	return symEig(a)
+}
 
 // symEig is the symmetric eigensolver behind Gonum.SymEig. Replaced in an init()
 // by the build-tagged accelerated implementations.

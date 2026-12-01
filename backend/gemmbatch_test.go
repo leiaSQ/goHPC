@@ -3,6 +3,7 @@ package backend
 import (
 	"math"
 	"math/rand"
+	"runtime"
 	"testing"
 )
 
@@ -127,4 +128,59 @@ func TestGemmBatchLengthMismatch(t *testing.T) {
 		}
 	}()
 	GemmBatch(be, false, false, 1, []BlockView{v, v}, []BlockView{v}, 0, []BlockView{v, v})
+}
+
+// TestGemmBatchMixedShapes: the members of a batch share one shape. The host could apply a
+// mixed batch correctly, which is exactly why it must refuse it — a device takes every
+// member's dimensions from member 0.
+func TestGemmBatchMixedShapes(t *testing.T) {
+	be := Gonum{}
+	v := colMajor(be, 2, 2, 0, []float64{1, 2, 3, 4})
+	w := colMajor(be, 1, 2, 0, []float64{1, 2})
+	defer func() {
+		if recover() == nil {
+			t.Fatal("expected a panic for a batch whose members differ in shape")
+		}
+	}()
+	GemmBatch(be, false, false, 1, []BlockView{v, v}, []BlockView{v, v}, 0, []BlockView{v, w})
+}
+
+// TestGemmBatchConcurrentMatchesLoop: the host's fan-out over the members gives the looped
+// result bit for bit.
+func TestGemmBatchConcurrentMatchesLoop(t *testing.T) {
+	old := HostBatchMinFlops
+	HostBatchMinFlops = 0
+	defer func() { HostBatchMinFlops = old }()
+	prev := runtime.GOMAXPROCS(4)
+	defer runtime.GOMAXPROCS(prev)
+
+	be := Gonum{}
+	rng := rand.New(rand.NewSource(11))
+	const members, m, k, n = 37, 6, 4, 5
+	panel := func(rows, cols int) BlockView {
+		d := make([]float64, rows*cols)
+		for i := range d {
+			d[i] = rng.NormFloat64()
+		}
+		return BlockView{V: be.Upload(d), Rows: rows, Cols: cols, Ld: rows}
+	}
+	var a, b, batched, looped []BlockView
+	for range members {
+		a, b = append(a, panel(m, k)), append(b, panel(k, n))
+		c := panel(m, n)
+		batched = append(batched, c)
+		looped = append(looped, BlockView{V: be.Upload(be.Download(c.V)), Rows: m, Cols: n, Ld: m})
+	}
+	GemmBatch(be, false, false, 0.5, a, b, 1, batched)
+	for i := range a {
+		be.Gemm(false, false, 0.5, a[i], b[i], 1, looped[i])
+	}
+	for i := range a {
+		got, want := be.Download(batched[i].V), be.Download(looped[i].V)
+		for idx := range want {
+			if got[idx] != want[idx] {
+				t.Fatalf("member %d elem %d: batched %g != looped %g", i, idx, got[idx], want[idx])
+			}
+		}
+	}
 }

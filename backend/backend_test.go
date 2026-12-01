@@ -592,3 +592,80 @@ func BenchmarkSymEig(b *testing.B) {
 		}
 	}
 }
+
+// mustPanic runs f and fails the test unless it panics.
+func mustPanic(t *testing.T, what string, f func()) {
+	t.Helper()
+	defer func() {
+		if recover() == nil {
+			t.Fatalf("%s: expected a panic", what)
+		}
+	}()
+	f()
+}
+
+// TestHostSliceBoundedByLength: a view may not be re-sliced past its own end. A column of a
+// panel is followed in memory by the next column, so an unchecked slice would hand that out.
+func TestHostSliceBoundedByLength(t *testing.T) {
+	be := Gonum{}
+	v := be.Upload(Vec{1, 2, 3, 4, 5, 6})
+	col := v.Slice(0, 2)
+	if got := be.Download(col.Slice(1, 1)); len(got) != 1 || got[0] != 2 {
+		t.Fatalf("in-range sub-slice = %v, want [2]", got)
+	}
+	mustPanic(t, "slice past the view's length", func() { col.Slice(0, 5) })
+	mustPanic(t, "negative offset", func() { v.Slice(-1, 2) })
+	mustPanic(t, "negative length", func() { v.Slice(2, -1) })
+}
+
+// TestEmptyOperands: a product with a zero dimension is nothing to do, not an error, and an
+// empty range of a panel is an empty panel. These are what a block coupling to an empty
+// configuration class, or the empty last chunk of a chunked loop, look like.
+func TestEmptyOperands(t *testing.T) {
+	be := Gonum{}
+	if c := MatMul(NewMat(3, 2), NewMat(2, 0)); c.Rows != 3 || c.Cols != 0 {
+		t.Fatalf("MatMul(3x2, 2x0) is %dx%d", c.Rows, c.Cols)
+	}
+	if y := NewMat(3, 0).MulVec(nil); len(y) != 3 {
+		t.Fatalf("(3x0).MulVec has length %d, want 3", len(y))
+	}
+	y := be.Alloc(3)
+	be.GemvN(1, be.UploadMat(NewMat(3, 0)), be.Alloc(0), y)
+	be.GemvT(1, be.UploadMat(NewMat(0, 3)), be.Alloc(0), y)
+
+	band := BlockView{V: be.Alloc(11), Rows: 3, Cols: 3, Ld: 4} // a 3-row band of a 4-row panel
+	if e := band.ColRange(1, 1); e.Cols != 0 || e.Rows != 3 || e.V.Len() != 0 {
+		t.Fatalf("empty ColRange = %d x %d over %d elements", e.Rows, e.Cols, e.V.Len())
+	}
+	none := BlockView{V: be.Alloc(0), Rows: 4, Cols: 0, Ld: 4}
+	if e := none.RowRange(1, 2); e.Cols != 0 || e.Rows != 2 {
+		t.Fatalf("RowRange of a panel without columns = %d x %d", e.Rows, e.Cols)
+	}
+	zero := BlockView{V: be.Alloc(0), Rows: 0, Cols: 2, Ld: 0}
+	c := BlockView{V: be.Alloc(4), Rows: 2, Cols: 2, Ld: 2}
+	be.Gemm(true, false, 1, zero, zero, 1, c) // 2x0 times 0x2 accumulates nothing
+	for i, x := range be.Download(c.V) {
+		if x != 0 {
+			t.Fatalf("empty Gemm wrote %g at %d", x, i)
+		}
+	}
+}
+
+// TestSymEigDegenerateInput: no eigenpairs for an empty matrix, on every build, and a
+// refusal for one that is not square.
+func TestSymEigDegenerateInput(t *testing.T) {
+	be := Gonum{}
+	evals, evecs := be.SymEig(NewMat(0, 0))
+	if len(evals) != 0 || evecs.Rows != 0 || evecs.Cols != 0 {
+		t.Fatalf("SymEig(0x0) = %v, %dx%d", evals, evecs.Rows, evecs.Cols)
+	}
+	mustPanic(t, "SymEig of a 2x3 matrix", func() { be.SymEig(NewMat(2, 3)) })
+}
+
+// TestSymEigReadsUpperTriangle pins which triangle the interface documents.
+func TestSymEigReadsUpperTriangle(t *testing.T) {
+	evals, _ := Gonum{}.SymEig(Mat{Rows: 2, Cols: 2, Data: []float64{1, 0.5, 99, 1}})
+	if math.Abs(evals[0]-0.5) > 1e-12 || math.Abs(evals[1]-1.5) > 1e-12 {
+		t.Fatalf("eigenvalues %v, want [0.5 1.5] from the upper triangle", evals)
+	}
+}
