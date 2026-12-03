@@ -101,7 +101,9 @@ go build -tags hip ./...
 `ROCM_PATH` names the ROCm prefix (default `/opt/rocm`), `GOHPC_HIP_ARCH` the GPU
 architectures (`gfx90a gfx942`; default the machine's own), `HIPCC` and `HIPIFY` the
 tools. The kernels are compiled with `-ffp-contract=off`, which the banded eigensolver's
-replay needs to stay bit-identical to the host.
+replay needs to stay bit-identical to the host. A kernel loads only on an architecture it
+was compiled for, as the runtime reports it: do not run under `HSA_OVERRIDE_GFX_VERSION`
+unless the kernels were built for the overridden architecture too.
 
 Debugging switches, read from the environment (`ADCGO_`-prefixed names are still
 honoured): `GOHPC_CUDA_STRICT=1` (`GOHPC_HIP_STRICT=1` on the hip build) synchronizes the device after every kernel launch, so

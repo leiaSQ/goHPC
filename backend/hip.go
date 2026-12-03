@@ -6,8 +6,10 @@
 // and DeviceAccess are in gpu_kernels.go. Built and tested here
 // on a Radeon 890M (gfx1150); the deployment target is AMD Instinct (CDNA).
 //
-// gfx1150 may need HSA_OVERRIDE_GFX_VERSION=11.0.0 in the environment so rocBLAS
-// selects a compatible kernel library.
+// On a ROCm too old to know gfx1150, HSA_OVERRIDE_GFX_VERSION=11.0.0 makes rocBLAS select
+// a compatible kernel library. The override also changes the architecture this package's
+// own kernels must have been compiled for (scripts/build_hip_kernels, GOHPC_HIP_ARCH); a
+// ROCm that runs gfx1150 natively (7.2 does) needs no override and must not get one.
 package backend
 
 /*

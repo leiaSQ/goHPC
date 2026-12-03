@@ -24,8 +24,15 @@
 # HIPCC            the compiler (default hipcc). HIP_PLATFORM is set to amd for it unless the
 #                  environment says otherwise: on a machine that also has a CUDA toolkit hipcc
 #                  would drive nvcc. HIP_CLANG_PATH is hipcc's own way to name its clang.
+#                  Compiler, HIP headers and the runtime linked later should be one ROCm
+#                  release; with several installed, a clang of the runtime's release does it:
+#                  ROCM_PATH=/usr HIPCC="/usr/lib64/rocm/llvm/bin/clang++ -x hip --rocm-path=/usr"
 # GOHPC_HIP_ARCH   the GPU architectures to compile for, e.g. "gfx90a gfx942" (default: the
-#                  compiler's, which is the machine's own GPU)
+#                  compiler's, which is the machine's own GPU). A kernel only loads on an
+#                  architecture it was compiled for, and that is the one the RUNTIME reports:
+#                  under HSA_OVERRIDE_GFX_VERSION=11.0.0 a gfx1150 object is refused
+#                  (hipError_t 218, or a fault in the launcher), so either leave the override
+#                  off or name the overridden architecture here as well.
 # GOHPC_HIPFLAGS   extra compiler flags
 #
 # -ffp-contract=off is not optional: bandeig_kernels.cu is bit-exact against the host only
@@ -63,7 +70,10 @@ hip_one() {
     fi
     echo "hipify: $ker.cu"
     # shellcheck disable=SC2086
-    $hipify "$cu" > "$cpp.tmp.$$" || { rm -f "$cpp.tmp.$$"; echo "build_hip_kernels: hipify failed for $ker.cu" >&2; exit 1; }
+    # The translation sits in a cgo package directory, where `go build` hands every .cpp to the
+    # host C++ compiler. The build constraint on its first line keeps Go away from it; to hipcc
+    # it is a comment.
+    { printf '//go:build ignore\n\n'; $hipify "$cu"; } > "$cpp.tmp.$$" || { rm -f "$cpp.tmp.$$"; echo "build_hip_kernels: hipify failed for $ker.cu" >&2; exit 1; }
     # A CUDA name HIPIFY has no translation for is left in place, and would otherwise surface
     # as a compiler error about an identifier nobody wrote. Comments are not code: drop them
     # before looking.
@@ -77,7 +87,7 @@ hip_one() {
     mv -f "$cpp.tmp.$$" "$cpp"
     echo "hipcc: $ker.hip.cpp"
     # shellcheck disable=SC2086
-    $hipcc -O3 -std=c++14 -fPIC -ffp-contract=off -I"$ROCM_PATH/include" $arch ${GOHPC_HIPFLAGS:-} \
+    $hipcc -O3 -std=c++17 -fPIC -ffp-contract=off -I"$ROCM_PATH/include" $arch ${GOHPC_HIPFLAGS:-} \
         -c "$cpp" -o "$obj.tmp.$$" || { rm -f "$obj.tmp.$$"; echo "build_hip_kernels: hipcc failed for $ker.hip.cpp" >&2; exit 1; }
     mv -f "$obj.tmp.$$" "$obj"
 }
