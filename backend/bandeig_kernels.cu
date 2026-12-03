@@ -1,6 +1,6 @@
 // bandeig_kernels.cu — device replay of the projected banded eigensolver's deferred eigenvector
-// rotations (internal/adc/lanczos/bandeig.go, zTape). Linked into the cuda build by
-// cuda_kernels.go; the host twin is zAccum.replay.
+// rotations (internal/adc/lanczos/bandeig.go, zTape). Linked into the cuda and hip
+// builds by gpu_kernels.go; the host twin is zAccum.replay.
 //
 // WHY THIS IS ON A DEVICE AT ALL. Mode B's band→tridiagonal reduction plus QL sweep is the stage
 // a whole-band DIP run disappears into for days. At the production shape (dim 308000,
@@ -21,7 +21,11 @@
 // nvcc and hipcc do by default (-fmad=true), and a contracted product rounds once where Go rounds
 // twice, so every arithmetic step below uses the explicit round-to-nearest intrinsics __dmul_rn /
 // __dadd_rn / __dsub_rn. Do not "simplify" them back to operators, and do not rely on the build
-// passing -fmad=false: the intrinsics make the guarantee local to this file. Operand order is
+// passing -fmad=false: the intrinsics make the guarantee local to this file. That holds for nvcc.
+// clang's HIP header defines the same names as the plain operators (unless
+// OCML_BASIC_ROUNDED_OPERATIONS is set), which it is then free to contract, so the hip build
+// carries the guarantee in its flags instead: scripts/build_hip_kernels compiles every kernel with
+// -ffp-contract=off. Operand order is
 // copied from bnd2td.f / tddiag.f exactly as in the host path, because that is the other way a bit
 // can move. TestGPUBandEigReplayParity compares device against host with !=.
 //
@@ -30,11 +34,7 @@
 // thread owns one row, so consecutive threads touch consecutive addresses of a column and the
 // accesses coalesce.
 
-#ifdef __HIP_PLATFORM_AMD__
-#include <hip/hip_runtime.h>
-#else
 #include <cuda_runtime.h>
-#endif
 #include <stdint.h>
 
 // Op kinds, in lockstep with the zOp* constants in internal/adc/lanczos/bandeig.go. The Go side
@@ -171,11 +171,7 @@ int bandeig_replay_z_launch(int rows, int ld, int lo, int hi, int threads,
 	threads = (threads / 32) * 32;
 	int blocks = (rows + threads - 1) / threads;
 	bandeig_replay_z<<<blocks, threads>>>(rows, ld, lo, hi, kind, col, f1, f2, z);
-#ifdef __HIP_PLATFORM_AMD__
-	return (int)hipGetLastError();
-#else
 	return (int)cudaGetLastError();
-#endif
 }
 
 // bandeig_replay_z_par_launch launches the concurrent form over (rows x ops).
@@ -206,11 +202,7 @@ int bandeig_replay_z_par(int rows, int ld, int lo, int hi, int threads,
 	dim3 blk(tx, ty);
 	dim3 grd((rows + tx - 1) / tx, (nops + ty - 1) / ty);
 	bandeig_replay_z_par<<<grd, blk>>>(rows, ld, lo, hi, kind, col, f1, f2, z);
-#ifdef __HIP_PLATFORM_AMD__
-	return (int)hipGetLastError();
-#else
 	return (int)cudaGetLastError();
-#endif
 }
 
 int bandeig_swap_z_launch(int rows, int ld, int i, int k, double* z) {
@@ -220,11 +212,7 @@ int bandeig_swap_z_launch(int rows, int ld, int i, int k, double* z) {
 	const int threads = 256;
 	int blocks = (rows + threads - 1) / threads;
 	bandeig_swap_z<<<blocks, threads>>>(rows, ld, i, k, z);
-#ifdef __HIP_PLATFORM_AMD__
-	return (int)hipGetLastError();
-#else
 	return (int)cudaGetLastError();
-#endif
 }
 
 } // extern "C"

@@ -9,7 +9,7 @@ against `backend.Backend`, on opaque `Vector` handles, and runs unchanged on
 | `gonum` | default, pure Go | the host reference: gonum's BLAS and LAPACK |
 | `openblas` | `-tags openblas` | the host with OpenBLAS and LAPACKE underneath |
 | `cuda` | `-tags cuda` | one NVIDIA GPU, or several: cuBLAS, cuSOLVER and this package's kernels |
-| `hip` | `-tags hip` | one AMD GPU: hipBLAS and hipSOLVER |
+| `hip` | `-tags hip` | one AMD GPU: hipBLAS, hipSOLVER and the same kernels, translated by HIPIFY |
 | distributed | `backend.NewDistributed` | a vector row-partitioned over several of the above, with peer-to-peer gathers |
 
 ```go
@@ -45,7 +45,7 @@ Programs built on this package rely on four things, and changes are held to them
    device pointers behind resident vectors.
 
 ```go
-// In the program, in a file built with -tags cuda that links its own kernel objects:
+// In the program, in a file built with -tags cuda (or hip) that links its own kernel objects:
 dev, ok := be.(backend.DeviceAccess)
 if !ok { /* host path */ }
 dev.Launch("my_kernel", func() int {
@@ -87,8 +87,24 @@ GOWORK=$PWD/.build/go.work go build -tags cuda ./...
 `CUDA_HOME` (or the `CUDA_INSTALL_PATH` / `CUDA_ROOT` a module system sets) names the
 toolkit; `GOHPC_GENCODE` the architectures to compile for (default sm_80, sm_86, sm_90).
 
+The `hip` build links the same two kernels. Their only source is the CUDA one:
+`scripts/build_hip_kernels` runs AMD's `hipify-perl` over each `.cu`, writes the
+translation beside it as `<name>.hip.cpp` (git-ignored, never edited) and compiles that
+with `hipcc`. It takes the same optional `<dir>` argument for a module in the cache, and
+`--kernels a.cu b.cu ...` does the same for a program's own kernels.
+
+```sh
+scripts/build_hip_kernels             # hipify-perl + hipcc: writes backend/*.hip.o
+go build -tags hip ./...
+```
+
+`ROCM_PATH` names the ROCm prefix (default `/opt/rocm`), `GOHPC_HIP_ARCH` the GPU
+architectures (`gfx90a gfx942`; default the machine's own), `HIPCC` and `HIPIFY` the
+tools. The kernels are compiled with `-ffp-contract=off`, which the banded eigensolver's
+replay needs to stay bit-identical to the host.
+
 Debugging switches, read from the environment (`ADCGO_`-prefixed names are still
-honoured): `GOHPC_CUDA_STRICT=1` synchronizes the device after every kernel launch, so
+honoured): `GOHPC_CUDA_STRICT=1` (`GOHPC_HIP_STRICT=1` on the hip build) synchronizes the device after every kernel launch, so
 that an asynchronous fault is reported against the launch that caused it;
 `GOHPC_DEV_ALLOC_TRACE=1` prints every device allocation and free;
 `GOHPC_EIG_THREADS` sets the thread count of the banded eigensolver's replay kernel.

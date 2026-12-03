@@ -411,9 +411,10 @@ type BandEigZ interface {
 
 // DeviceAccess is the optional capability through which a program runs device kernels
 // of its own: CUDA code that lives in the program's repository, is compiled and linked
-// there, and works on memory this package owns. It is the device counterpart of
-// HostData. The cuda backend implements it (cuda_kernels.go); the hip backend and
-// Gonum do not, so a caller that finds it absent takes its host path.
+// there (by nvcc, or for the hip build by hipcc after HIPIFY), and works on memory this
+// package owns. It is the device counterpart of HostData. The cuda and hip backends
+// implement it (gpu_kernels.go); Gonum does not, so a caller that finds it absent takes
+// its host path.
 //
 // A kernel launcher is an ordinary cgo call. What it needs from here is to be made on
 // the one OS thread that owns the device, with the device's context current -- every

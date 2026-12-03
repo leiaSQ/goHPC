@@ -2,7 +2,8 @@
 
 // hipBLAS cgo shim for the shared GPU backend (gpu_device.go). The DIP-ADC(2)
 // mat-vec and Lanczos recurrence run on an AMD GPU via ROCm/hipBLAS with vectors
-// and the assembled operator kept resident on the device. Built and tested here
+// and the assembled operator kept resident on the device; the package's own kernels
+// and DeviceAccess are in gpu_kernels.go. Built and tested here
 // on a Radeon 890M (gfx1150); the deployment target is AMD Instinct (CDNA).
 //
 // gfx1150 may need HSA_OVERRIDE_GFX_VERSION=11.0.0 in the environment so rocBLAS
@@ -26,6 +27,9 @@ static void  dev_h2d(void* d, const void* s, size_t b)    { hipMemcpy(d, s, b, h
 static void  dev_d2h(void* d, const void* s, size_t b)    { hipMemcpy(d, s, b, hipMemcpyDeviceToHost); }
 static void  dev_d2d(void* d, const void* s, size_t b)    { hipMemcpy(d, s, b, hipMemcpyDeviceToDevice); }
 static void  dev_sync(void)                                { hipDeviceSynchronize(); }
+static int   dev_sync_status(void)                         { return (int)hipDeviceSynchronize(); }
+// hipGetLastError reads AND resets the per-thread error state (see devClearError).
+static void  dev_clear_error(void)                         { hipGetLastError(); }
 
 // Multi-GPU peer copy for the distributed backend (twin of cuda.go). dev_can_peer asks
 // whether `dev` may read `peer`'s memory; dev_enable_peer authorizes the calling thread's
@@ -91,6 +95,27 @@ static int blas_gemm_batched(hipblasHandle_t h, int transA, int transB, int m, i
 	return (int)hipblasDgemmBatched(h, opA, opB, m, n, k, &alpha, A, lda, B, ldb, &beta, C, ldc, batch);
 }
 
+// Strided batched DGEMM: member t reads A + t*strideA, B + t*strideB, writes C + t*strideC.
+// hipBLAS 2 takes the strides as long long, like cuBLAS. Before that they were int, and there a
+// stride past INT_MAX is refused (HIPBLAS_STATUS_INVALID_VALUE) instead of being truncated into
+// a wrong product.
+static int blas_gemm_strided_batched(hipblasHandle_t h, int transA, int transB, int m, int n, int k,
+                                     double alpha, const double* A, int lda, long long strideA,
+                                     const double* B, int ldb, long long strideB,
+                                     double beta, double* C, int ldc, long long strideC, int batch) {
+	hipblasOperation_t opA = transA ? HIPBLAS_OP_T : HIPBLAS_OP_N;
+	hipblasOperation_t opB = transB ? HIPBLAS_OP_T : HIPBLAS_OP_N;
+#if defined(hipblasVersionMajor) && hipblasVersionMajor >= 2
+	return (int)hipblasDgemmStridedBatched(h, opA, opB, m, n, k, &alpha, A, lda, strideA,
+		B, ldb, strideB, &beta, C, ldc, strideC, batch);
+#else
+	if (strideA > 2147483647LL || strideB > 2147483647LL || strideC > 2147483647LL)
+		return (int)HIPBLAS_STATUS_INVALID_VALUE;
+	return (int)hipblasDgemmStridedBatched(h, opA, opB, m, n, k, &alpha, A, lda, (int)strideA,
+		B, ldb, (int)strideB, &beta, C, ldc, (int)strideC, batch);
+#endif
+}
+
 // ---- hipSOLVER: divide-and-conquer symmetric eigensolver on the device ----
 //
 // hipSOLVER deliberately mirrors the cuSOLVER API (it dispatches to rocSOLVER on AMD),
@@ -148,6 +173,41 @@ func ckHip(st C.int, op string) {
 		panic(fmt.Sprintf("backend: hip %s failed (hipError_t %d)", op, int(st)))
 	}
 }
+
+// ckDev is the name the code shared with the cuda build (gpu_kernels.go) checks a device
+// status by.
+func ckDev(st C.int, op string) { ckHip(st, op) }
+
+// ckDevAlloc reports a failed device allocation instead of returning a NULL that only faults
+// later, somewhere else. k_malloc (gpu_kernels.go) swallows hipMalloc's status and returns the
+// pointer, so NULL is the only signal there is.
+func ckDevAlloc(p unsafe.Pointer, bytes int, what string) unsafe.Pointer {
+	if p == nil && bytes > 0 {
+		st := C.dev_last_error()
+		panic(fmt.Sprintf("backend: hip %s: allocation of %d bytes returned NULL (hipError_t %d)",
+			what, bytes, int(st)))
+	}
+	return p
+}
+
+// hipStrict makes every kernel launch synchronize and check for asynchronous faults at its
+// own call site (GOHPC_HIP_STRICT=1); the twin of cuda.go's cudaStrict, with the same cost of
+// one device sync per launch.
+var hipStrict = env("HIP_STRICT") == "1"
+
+// ckLaunch checks a kernel launcher's returned hipError_t: this package's launchers and,
+// through DeviceAccess.Launch, a caller's.
+func ckLaunch(st C.int, op string) {
+	ckHip(st, op+" launch")
+	if hipStrict {
+		ckHip(C.dev_sync_status(), op+" (GOHPC_HIP_STRICT device sync)")
+	}
+}
+
+// devClearError discards the per-thread HIP error state. hipGetLastError both reads and
+// resets it, so a status the code deliberately tolerates (peer access already enabled) would
+// otherwise be reported by the next kernel launcher as its own failure.
+func devClearError() { C.dev_clear_error() }
 
 func devCount() int {
 	n := int(C.dev_count())
@@ -309,6 +369,26 @@ func blasGemmBatched(h unsafe.Pointer, transA, transB bool, m, n, k int, alpha f
 		C.double(beta), (**C.double)(c), C.int(ldc), C.int(batch))
 	if st != 0 {
 		panic(fmt.Sprintf("backend: hipblasDgemmBatched failed (status %d): transA=%v m=%d n=%d k=%d batch=%d", int(st), transA, m, n, k, batch))
+	}
+}
+
+// blasGemmStridedBatched: batch members at fixed element strides of a, b and c.
+func blasGemmStridedBatched(h unsafe.Pointer, transA, transB bool, m, n, k int, alpha float64,
+	a unsafe.Pointer, lda, strideA int, b unsafe.Pointer, ldb, strideB int, beta float64,
+	c unsafe.Pointer, ldc, strideC, batch int) {
+	var ta, tb C.int
+	if transA {
+		ta = 1
+	}
+	if transB {
+		tb = 1
+	}
+	st := C.blas_gemm_strided_batched(handle(h), ta, tb, C.int(m), C.int(n), C.int(k), C.double(alpha),
+		(*C.double)(a), C.int(lda), C.longlong(strideA), (*C.double)(b), C.int(ldb), C.longlong(strideB),
+		C.double(beta), (*C.double)(c), C.int(ldc), C.longlong(strideC), C.int(batch))
+	if st != 0 {
+		panic(fmt.Sprintf("backend: hipblasDgemmStridedBatched failed (hipblasStatus_t %d): transA=%v transB=%v m=%d n=%d k=%d lda=%d ldb=%d ldc=%d strides=%d/%d/%d batch=%d",
+			int(st), transA, transB, m, n, k, lda, ldb, ldc, strideA, strideB, strideC, batch))
 	}
 }
 

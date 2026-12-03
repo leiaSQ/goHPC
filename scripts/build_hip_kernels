@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+#
+# Build this package's device kernels for ROCm/HIP, which `go build -tags hip` links as
+# ${SRCDIR}/<name>.hip.o (backend/gpu_kernels.go, #cgo hip LDFLAGS).
+#
+# The kernels have ONE source, the CUDA one (backend/<name>.cu). AMD's HIPIFY translates it
+# here, at build time, into backend/<name>.hip.cpp, and hipcc compiles that. The translation
+# is a build artifact like the object: git-ignored, regenerated whenever the .cu is newer,
+# never edited.
+#
+#   scripts/build_hip_kernels             in a checkout: objects next to the sources
+#   scripts/build_hip_kernels <dir>       copy the module into <dir> and build there -- for a
+#                                         module in the read-only module cache (README.md)
+#   scripts/build_hip_kernels --kernels a.cu b.cu ...
+#                                         a program's own CUDA kernels (DeviceAccess): each
+#                                         becomes <name>.hip.cpp and <name>.hip.o beside its
+#                                         source, by the same translation and the same flags
+#
+# WHICH of this package's kernels is read out of gpu_kernels.go, as scripts/build_cuda_kernels
+# does.
+#
+# ROCM_PATH        the ROCm prefix when the tools are not on PATH (default /opt/rocm)
+# HIPIFY           the translator (default hipify-perl)
+# HIPCC            the compiler (default hipcc). HIP_PLATFORM is set to amd for it unless the
+#                  environment says otherwise: on a machine that also has a CUDA toolkit hipcc
+#                  would drive nvcc. HIP_CLANG_PATH is hipcc's own way to name its clang.
+# GOHPC_HIP_ARCH   the GPU architectures to compile for, e.g. "gfx90a gfx942" (default: the
+#                  compiler's, which is the machine's own GPU)
+# GOHPC_HIPFLAGS   extra compiler flags
+#
+# -ffp-contract=off is not optional: bandeig_kernels.cu is bit-exact against the host only
+# while no product is fused into an FMA, and under clang its __dmul_rn / __dadd_rn /
+# __dsub_rn are the plain operators (see the note in that file).
+set -euo pipefail
+
+: "${ROCM_PATH:=/opt/rocm}"
+tool() { # tool <name>: the program on PATH, else under the ROCm prefix
+    command -v "$1" 2>/dev/null && return 0
+    [ -x "$ROCM_PATH/bin/$1" ] && { echo "$ROCM_PATH/bin/$1"; return 0; }
+    return 1
+}
+hipify="${HIPIFY:-$(tool hipify-perl || true)}"
+[ -n "$hipify" ] || { echo "build_hip_kernels: hipify-perl not found (set ROCM_PATH or HIPIFY)" >&2; exit 1; }
+hipcc="${HIPCC:-$(tool hipcc || true)}"
+[ -n "$hipcc" ] || { echo "build_hip_kernels: hipcc not found (set ROCM_PATH or HIPCC)" >&2; exit 1; }
+export HIP_PLATFORM="${HIP_PLATFORM:-amd}"
+
+arch=""
+for a in ${GOHPC_HIP_ARCH:-}; do
+    arch="$arch --offload-arch=$a"
+done
+
+# hip_one <file.cu>: translate and compile one kernel source, beside itself.
+hip_one() {
+    local cu="$1" ker cpp obj left
+    ker="$(basename "$cu" .cu)"
+    cpp="${cu%.cu}.hip.cpp"
+    obj="${cu%.cu}.hip.o"
+    [ -f "$cu" ] || { echo "build_hip_kernels: $cu does not exist" >&2; exit 1; }
+    if [ -f "$obj" ] && [ -f "$cpp" ] && [ "$cpp" -nt "$cu" ] && [ "$obj" -nt "$cpp" ]; then
+        echo "hipcc: $ker.hip.o is up to date"
+        return 0
+    fi
+    echo "hipify: $ker.cu"
+    # shellcheck disable=SC2086
+    $hipify "$cu" > "$cpp.tmp.$$" || { rm -f "$cpp.tmp.$$"; echo "build_hip_kernels: hipify failed for $ker.cu" >&2; exit 1; }
+    # A CUDA name HIPIFY has no translation for is left in place, and would otherwise surface
+    # as a compiler error about an identifier nobody wrote. Comments are not code: drop them
+    # before looking.
+    left="$(sed -e 's|//.*$||' "$cpp.tmp.$$" | grep -n -E '\b(cuda[A-Z_][A-Za-z0-9_]*|cu(blas|solver|rand|sparse|fft)[A-Za-z0-9_]*|CUDA_[A-Z0-9_]+)\b|cuda_runtime' || true)"
+    if [ -n "$left" ]; then
+        rm -f "$cpp.tmp.$$"
+        echo "build_hip_kernels: HIPIFY left CUDA names in $ker.cu untranslated:" >&2
+        echo "$left" >&2
+        exit 1
+    fi
+    mv -f "$cpp.tmp.$$" "$cpp"
+    echo "hipcc: $ker.hip.cpp"
+    # shellcheck disable=SC2086
+    $hipcc -O3 -std=c++14 -fPIC -ffp-contract=off -I"$ROCM_PATH/include" $arch ${GOHPC_HIPFLAGS:-} \
+        -c "$cpp" -o "$obj.tmp.$$" || { rm -f "$obj.tmp.$$"; echo "build_hip_kernels: hipcc failed for $ker.hip.cpp" >&2; exit 1; }
+    mv -f "$obj.tmp.$$" "$obj"
+}
+
+if [ "${1:-}" = "--kernels" ]; then
+    shift
+    [ $# -ge 1 ] || { echo "build_hip_kernels: --kernels needs at least one .cu file" >&2; exit 1; }
+    for cu in "$@"; do
+        hip_one "$cu"
+    done
+    exit 0
+fi
+
+src="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+dst="$src"
+if [ $# -ge 1 ]; then
+    dst="$1"
+    mkdir -p "$dst"
+    dst="$(cd "$dst" && pwd)"
+    # The module cache is read-only, and so would the copy be.
+    cp -r "$src/." "$dst/"
+    chmod -R u+w "$dst"
+fi
+[ -w "$dst/backend" ] || {
+    echo "build_hip_kernels: $dst/backend is not writable; name a directory to build in" >&2
+    exit 1
+}
+
+kernels="$(grep -o '\${SRCDIR}/[A-Za-z0-9_]*\.hip\.o' "$dst/backend/gpu_kernels.go" \
+           | sed 's|.*/||; s|\.hip\.o$||' | sort -u)"
+[ -n "$kernels" ] || {
+    echo "build_hip_kernels: backend/gpu_kernels.go names no hip kernel objects" >&2
+    exit 1
+}
+for ker in $kernels; do
+    hip_one "$dst/backend/$ker.cu"
+done
+echo "$dst"

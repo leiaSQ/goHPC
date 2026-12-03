@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 #
 # Compile this package's CUDA kernels, which `go build -tags cuda` links as
-# ${SRCDIR}/<name>.o (backend/cuda_kernels.go, #cgo LDFLAGS).
+# ${SRCDIR}/<name>.o (backend/gpu_kernels.go, #cgo cuda LDFLAGS).
 #
 #   scripts/build_cuda_kernels            in a checkout: objects next to the sources
 #   scripts/build_cuda_kernels <dir>      copy the module into <dir> and compile there --
 #                                         for a module in the read-only module cache; the
 #                                         consumer then builds against <dir> (README.md)
 #
-# WHICH kernels is read out of cuda_kernels.go, not listed here, so the list cannot fall
+# WHICH kernels is read out of gpu_kernels.go, not listed here, so the list cannot fall
 # behind the link line. An object newer than its source is left alone.
 #
 # CUDA_HOME names the toolkit when nvcc is not on PATH; GOHPC_GENCODE the architectures
@@ -41,10 +41,10 @@ for arch in ${GOHPC_GENCODE:-80 86 90}; do
     gencode="$gencode -gencode arch=compute_$arch,code=sm_$arch"
 done
 
-kernels="$(grep -o '\${SRCDIR}/[A-Za-z0-9_]*\.o' "$dst/backend/cuda_kernels.go" \
+kernels="$(grep -o '\${SRCDIR}/[A-Za-z0-9_]*\.o' "$dst/backend/gpu_kernels.go" \
            | sed 's|.*/||; s|\.o$||' | sort -u)"
 [ -n "$kernels" ] || {
-    echo "build_cuda_kernels: backend/cuda_kernels.go names no kernel objects" >&2
+    echo "build_cuda_kernels: backend/gpu_kernels.go names no kernel objects" >&2
     exit 1
 }
 for ker in $kernels; do

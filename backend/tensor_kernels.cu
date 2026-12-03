@@ -1,6 +1,6 @@
 // tensor_kernels.cu — device kernels of backend.TensorKernels (tensor.go), the σ-build of
-// the generated ISR operators (internal/adc/isrgen/sigma). Linked into the cuda build by
-// cuda_kernels.go; host twins are sigma.einsumHost and the sigma host pack kernels.
+// the generated ISR operators (internal/adc/isrgen/sigma). Linked into the cuda and hip
+// builds by gpu_kernels.go; host twins are sigma.einsumHost and the sigma host pack kernels.
 //
 // tensor_einsum: out += alpha · Σ a·b over label assignments. The labels are split into
 // the ones out carries ("outer") and the ones it does not ("inner", summed). One thread

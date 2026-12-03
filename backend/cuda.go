@@ -175,6 +175,10 @@ func ckCuda(st C.int, op string) {
 	}
 }
 
+// ckDev is the name the code shared with the hip build (gpu_kernels.go) checks a device
+// status by.
+func ckDev(st C.int, op string) { ckCuda(st, op) }
+
 func ckBlas(st C.int, op string) {
 	if st != 0 {
 		panic(fmt.Sprintf("backend: cublas %s failed (cublasStatus_t %d)", op, int(st)))
@@ -243,7 +247,7 @@ func devMalloc(n int) unsafe.Pointer {
 // A free during panic unwinding must not mask the original panic, so a failure here is reported
 // on stderr instead of panicking when one is already in flight.
 // ckDevAlloc reports a failed device allocation instead of returning a NULL that only faults
-// later, somewhere else. k_malloc (cuda_kernels.go) swallows cudaMalloc's status and returns the
+// later, somewhere else. k_malloc (gpu_kernels.go) swallows cudaMalloc's status and returns the
 // pointer, so NULL is the only signal there is — and these are the big ones: DeviceERI uploads
 // norb⁴ doubles, 16 GB at the production system's norb=212.
 func ckDevAlloc(p unsafe.Pointer, bytes int, what string) unsafe.Pointer {
