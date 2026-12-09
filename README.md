@@ -130,9 +130,10 @@ there depends on it.
   the NPU (default: the first suitable one).
 - `go run ./photonic/cmd/unitprobe [-backend qant]` measures a unit's timing, equivalent
   bits and read-out noise.
-- State: the software unit and the backend are tested here. The `qant` binding compiles
-  against the v2.5.0 headers and has not been run: neither against the toolkit's
-  `cpu-backend` library nor on hardware. `go test -tags qant ./photonic/` is that run.
+- State: the software unit and the backend are tested without the tag. The `qant` binding
+  passes `go test -tags qant ./photonic/` against the toolkit's v2.5.0 `cpu-backend`
+  library (glibc 2.34 or later), which probes at 9.4 to 10.1 equivalent bits and no noise;
+  the software unit probes at 10.1 to 10.6. It has not been run on photonic hardware.
 
 ## Past one node
 
