@@ -111,6 +111,29 @@ that an asynchronous fault is reported against the launch that caused it;
 `GOHPC_DEV_ALLOC_TRACE=1` prints every device allocation and free;
 `GOHPC_EIG_THREADS` sets the thread count of the banded eigensolver's replay kernel.
 
+## Reduced-precision units
+
+Package [`photonic`](photonic) is the host backend with a reduced-precision
+matrix-vector unit beside it, for solvers that form their answer in float64 and take only
+search directions from an inexact product. It is separate from `backend` and nothing
+there depends on it.
+
+- `be.Reduced(true)` sends the products with uploaded blocks (`GemvN`, `GemvT`, `GemmMat`,
+  `GemmMatBatched`) to the unit; `be.Reduced(false)` returns them to float64. Everything
+  else is the host backend's at all times.
+- Operands cross to the unit as bfloat16 (8 significant bits), each block and each input
+  column scaled to within [-1, 1]; scales and accumulation are float64.
+- `bfloat16` (registered on import) is the unit in software. `qant` (`-tags qant`) binds
+  one NPU of the Q.ANT native computing toolkit, v2.5; it needs the toolkit's headers,
+  DLPack's (1.0 or later) and the toolkit's library, named by the build:
+  `CGO_LDFLAGS="-l:libqant_native_computing_toolkit.so.2.5.0"`. `GOHPC_QANT_NPU` picks
+  the NPU (default: the first suitable one).
+- `go run ./photonic/cmd/unitprobe [-backend qant]` measures a unit's timing, equivalent
+  bits and read-out noise.
+- State: the software unit and the backend are tested here. The `qant` binding compiles
+  against the v2.5.0 headers and has not been run: neither against the toolkit's
+  `cpu-backend` library nor on hardware. `go test -tags qant ./photonic/` is that run.
+
 ## Past one node
 
 [`docs/multinode_transport.md`](docs/multinode_transport.md) is the decision record for
